@@ -1,0 +1,20 @@
+# Checkov on the JSON plans written by the plan job (framework terraform_plan):
+# the resources exactly as they will be applied, after Terragrunt inputs and
+# the wrapper modules. Every finding is reported; only the checks below fail the
+# job (hard-fail-on without soft-fail-on = soft fail for everything else).
+framework:
+  - terraform_plan
+hard-fail-on:
+  - CKV_AWS_24    # security group: ingress 0.0.0.0/0 to port 22
+  - CKV_AWS_25    # security group: ingress 0.0.0.0/0 to port 3389
+  - CKV_AWS_260   # security group: ingress 0.0.0.0/0 to port 80
+  - CKV_AWS_277   # security group: ingress 0.0.0.0/0 to all ports (-1)
+
+# Accepted findings: .checkov.baseline lists resource + check pairs that no
+# longer fail the job (reported as skipped, "baseline-skipped", in the log and
+# the MR note) - each one an exposure accepted on purpose, with its reason in
+# the MR that adds it. A resource not listed, or another check on a listed
+# resource, still fails. Edit the file by hand; never regenerate it with
+# --create-baseline (that accepts every current finding).
+baseline: .checkov.baseline
+output-baseline-as-skipped: true

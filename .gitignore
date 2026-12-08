@@ -1,0 +1,20 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+tf_log
+
+# Terragrunt
+.terragrunt-cache/
+.terragrunt-stack/
+
+# CI output when the scripts run locally
+ci-out/
+__pycache__/
+
+.DS_Store
+
+# .terraform.lock.hcl is NOT ignored: every unit commits its lock file, so a
+# provider version changes only through a reviewed MR (docs/structure.md).

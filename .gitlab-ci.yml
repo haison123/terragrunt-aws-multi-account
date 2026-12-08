@@ -1,0 +1,472 @@
+# Terragrunt CI, Atlantis-style: plan in the merge request, apply from the
+# merge request before it merges, one MR at a time per unit (docs/ci.md).
+#
+#   MR into the default branch (main)
+#       detect -> static (fmt, hcl validate, terraform validate + tflint,
+#       module tests) -> MR unit locks -> plan -> checkov on the plans -> MR
+#       note -> apply (manual, gated: main's changes since the branch reach
+#       none of its units, locks held, saved plans applied as they are); a
+#       unit the MR deletes is planned as DESTROY in a worktree of the base
+#       and destroyed by the same manual job (label unit-delete-approved)
+#   MR into any other branch
+#       detect -> static only
+#   push to the default branch (merge)
+#       detect -> plan -> checkov -> post-merge: a clean plan releases the
+#       merged MR's locks, otherwise comment on the MR and keep them
+#   schedule   SCHEDULE_TASK=drift: plan every unit of UNIT_ENVS, fail on any change
+#              SCHEDULE_TASK=clean-locks: release locks of closed MRs
+#   web        Run pipeline: plan TG_UNITS="aws/... aws/..." or ALL_UNITS=true
+#
+# AWS credentials: GitLab OIDC only (id_tokens), no stored keys. Each unit
+# runs as its own account's plan role, or apply role in the apply job
+# (ci/aws_auth.py); the role trust policies decide which job may assume which
+# role (bootstrap/, docs/ci.md "Credentials").
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    # A main pipeline covers only ITS push (detect: CI_COMMIT_BEFORE_SHA ->
+    # head) and releases only ITS merged MR's locks. Auto-cancelled by the
+    # next merge, that merge's units would never be planned again and its MR
+    # would keep its locks: a job that has not started counts as
+    # interruptible, so `interruptible: false` on post-merge cannot prevent
+    # it. Main pipelines always run to the end.
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      auto_cancel:
+        on_new_commit: none
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  CI_OUT: ci-out
+  # Pinned tools, baked into CI_IMAGE by ci/image/build.sh (docs/ci.md). Bump a
+  # version here, bump the -rN suffix of CI_IMAGE, build, then merge.
+  TF_VERSION: "1.15.6"
+  TG_VERSION: "1.2.2"
+  TG_SHA256: "1ba4ad11cf6ac277e8ba59a3fdceb8576778e22f6a24bedd542e91bad9f36491" # terragrunt_linux_amd64
+  TFLINT_VERSION: "0.55.0"
+  TFLINT_SHA256: "a2baead74dfcbcb4fade8ba6e1a7dd29b090edec2b8c6594c1e047d6a6487363" # tflint_linux_amd64.zip
+  CHECKOV_IMAGE: "bridgecrew/checkov:3.2.447"
+  CI_IMAGE: "$CI_REGISTRY_IMAGE/ci:tf1.15.6-tg1.2.2-tflint0.55.0-r1"
+  TF_IN_AUTOMATION: "true"
+  # Units run at once by run --all (validate, plan, apply). Every unit is its
+  # own terraform process with its own providers: raise with the runner memory.
+  TG_PARALLELISM: "4"
+  TG_PROVIDER_CACHE_DIR: "${CI_PROJECT_DIR}/.tg-provider-cache"
+  SCHEDULE_TASK: ""   # drift | clean-locks, set on each pipeline schedule
+  TG_UNITS: ""        # web pipelines: units to plan
+  ALL_UNITS: "false"  # web pipelines: plan every unit
+  UNIT_ENVS: ""       # schedule / ALL_UNITS: only these envs ("prd", "dev stg"); empty = all
+  # Deleted units: envs whose units the apply job may destroy ("*" = every
+  # env), and whether a destroy needs an MR approval by someone other than
+  # the author. Env of a unit = `env` of its account.hcl (ci/unit_path.py).
+  DESTROY_ENVS: "*"
+  DESTROY_REQUIRE_APPROVAL: "false"
+
+default:
+  image:
+    name: $CI_IMAGE
+    entrypoint: [""]
+  interruptible: true
+  before_script:
+    - . ci/setup.sh
+
+stages:
+  - detect
+  - static
+  - lock
+  - plan
+  - report
+  - apply
+  - post-merge
+
+# --------------------------------------------------------------------- rules
+.rules:mr-any:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+.rules:mr-default:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+
+.rules:plan:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TASK == "drift"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+.artifacts:out:
+  artifacts:
+    when: always
+    expire_in: 1 week
+    access: developer
+    paths:
+      - ci-out/
+
+# Provider binaries (Terragrunt's provider cache), restored by every job that
+# runs terragrunt.
+.provider-cache:
+  cache:
+    - key: tg-provider-cache
+      paths:
+        - .tg-provider-cache/
+
+# ------------------------------------------------------------------ AWS roles
+# The job's GitLab ID token, exchanged per unit for its account's role by
+# ci/aws_auth.py (ci/setup.sh). aud = the GitLab instance URL, which is the
+# client ID of the IAM OIDC provider in every account (bootstrap/).
+.aws:plan:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: $CI_SERVER_URL
+  variables:
+    TG_IAC_ROLE: plan
+
+# The apply role trusts only jobs that deploy to a PROTECTED environment of
+# tier production (sub claim ...:environment_protected:true:deployment_tier:production,
+# docs/ci.md): protect the environment `terragrunt-apply` and choose who may
+# deploy to it. A job added to the pipeline by an MR cannot reach the apply
+# role unless the person running it is allowed to deploy there.
+.aws:apply:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: $CI_SERVER_URL
+  variables:
+    TG_IAC_ROLE: apply
+  environment:
+    name: terragrunt-apply
+    deployment_tier: production
+    action: start
+
+# -------------------------------------------------------------------- detect
+# detect - WHICH units this pipeline covers. MR: Terragrunt's Git filter on the
+# MR diff (a unit whose directory changed, or that reads a changed file:
+# root.hcl, common.hcl, account.hcl, region.hcl, _envcommon/*.hcl, a local
+# module). Push to main: the pushed commits. Schedule / ALL_UNITS=true: every
+# unit. Writes ci-out/affected.txt, moved.txt, deleted.txt; every later job
+# works on that list. No AWS access.
+detect:
+  stage: detect
+  extends: .artifacts:out
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TASK == "drift"
+    - if: $CI_PIPELINE_SOURCE == "web"
+  variables:
+    GIT_DEPTH: "0" # the Git filter needs the base commit
+    JOB_DESCRIPTION: "lists the units this pipeline covers (Git filter on the MR diff / pushed commits, or every unit) -> ci-out/affected.txt, moved.txt, deleted.txt"
+  script:
+    - ci/detect.sh
+  artifacts:
+    reports:
+      dotenv: ci-out/detect.env
+
+# -------------------------------------------------------------------- static
+# static:hcl - formatting and syntax of EVERY .hcl under aws/, no AWS, no init.
+static:hcl:
+  stage: static
+  extends: .rules:mr-any
+  needs: []
+  variables:
+    JOB_DESCRIPTION: "formatting (hcl fmt --check) and HCL syntax/references (hcl validate) of every .hcl under aws/ - no AWS, no init"
+  script:
+    - info "terragrunt hcl fmt --check - every .hcl under aws/ must be formatted (fix locally with terragrunt hcl fmt --working-dir aws)"
+    - terragrunt hcl fmt --check --diff --working-dir aws
+    - info "terragrunt hcl validate - HCL syntax, includes and references of every unit"
+    - terragrunt hcl validate --working-dir aws
+    - info "formatting and HCL validation passed"
+
+# static:validate - two passes over the affected units, one init:
+#   1. `terraform init` + `terraform validate`: every input exists in the
+#      module with the right type, required inputs are set. Blocking.
+#   2. TFLint (.tflint.hcl, AWS ruleset) through the tflint hook of
+#      aws/root.hcl, reusing pass 1's init: invalid instance types, regions,
+#      deprecated arguments... Not blocking (ci-out/tflint.md -> MR note).
+# Plan role: dependency outputs are read from state when it exists.
+static:validate:
+  stage: static
+  extends: [.rules:mr-any, .artifacts:out, .provider-cache, .aws:plan]
+  needs: [detect]
+  variables:
+    TFLINT_PASS: "true" # ci/setup.sh: check the TFLint binary
+    JOB_DESCRIPTION: "terraform init + validate of the affected units (input names and types - no plan), then TFLint on the same init (AWS ruleset - not blocking)"
+  script:
+    - ci/run_units.sh validate
+    - ci/run_units.sh tflint
+  after_script:
+    - |
+      [ -f ci-out/tflint.md ] || printf '#### TFLint\n\n%s\n' ":grey_question: not run - validate failed first, see job ${CI_JOB_URL}" > ci-out/tflint.md
+
+# static:modules - the local wrapper modules (modules/) and bootstrap/:
+# formatting, and `terraform test` with a mocked AWS provider (modules/_mocks/)
+# - their guardrails and validations, no AWS access.
+static:modules:
+  stage: static
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - modules/**/*
+          - bootstrap/**/*
+  variables:
+    JOB_DESCRIPTION: "terraform fmt + terraform test (mocked AWS provider) of every module under modules/ and of bootstrap/"
+  script:
+    - terraform fmt -check -recursive -diff modules
+    - terraform fmt -check -recursive -diff bootstrap
+    - |
+      rc=0
+      for m in modules/*/ bootstrap/; do
+        [ -d "$m/tests" ] || continue
+        info "terraform test ${m%/}"
+        (cd "$m" && terraform init -backend=false -input=false -no-color >/dev/null && terraform test -no-color) || rc=1
+      done
+      exit $rc
+
+# static:ci - the self-tests of the CI scripts (fakes for S3, GitLab and git).
+static:ci:
+  stage: static
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - ci/**/*
+          - aws/common.hcl
+          - aws/*/account.hcl
+  image: python:3.12-alpine
+  variables:
+    JOB_DESCRIPTION: "self-tests of ci/*.py: apply gate, MR locks, state backend and auth, unit paths"
+  before_script:
+    - . ci/banner.sh
+  script:
+    - for t in ci/selftest_*.py; do python3 "$t" || exit 1; done
+
+# static:deleted-units - an MR that moves a unit (its state key follows the
+# path) or deletes one (its resources get destroyed) fails here until the MR
+# carries the label unit-move-approved / unit-delete-approved (docs/ci.md).
+static:deleted-units:
+  stage: static
+  extends: .rules:mr-any
+  needs: [detect]
+  image: alpine:3.20
+  variables:
+    JOB_DESCRIPTION: "fails if the MR moves or deletes a unit, until the label unit-move-approved / unit-delete-approved (deleted = its resources will be destroyed)"
+  before_script:
+    - . ci/banner.sh
+  script:
+    - info "moved units - $(grep -c . ci-out/moved.txt || true), deleted units - $(grep -c . ci-out/deleted.txt || true), MR labels - ${CI_MERGE_REQUEST_LABELS:-none}"
+    - |
+      if [ -s ci-out/moved.txt ]; then
+        echo "Units moved by this MR (their state key changes with the path):"
+        cat ci-out/moved.txt
+        case ",${CI_MERGE_REQUEST_LABELS:-}," in
+          *,unit-move-approved,*) echo "label unit-move-approved: accepted (apply still refuses unless every moved unit plans without create/destroy)" ;;
+          *) echo "Move their state first (docs/ci.md), then add the MR label unit-move-approved."; exit 1 ;;
+        esac
+      fi
+    - |
+      if [ -s ci-out/deleted.txt ]; then
+        echo "Units deleted by this MR - their resources are destroyed by the manual apply job (destroy plan in the MR note):"
+        cat ci-out/deleted.txt
+        case ",${CI_MERGE_REQUEST_LABELS:-}," in
+          *,unit-delete-approved,*) echo "label unit-delete-approved: accepted (the apply job destroys them$([ "$DESTROY_REQUIRE_APPROVAL" = true ] && echo ' after an approval by someone other than the author'), envs: $DESTROY_ENVS)" ;;
+          *) echo "Check the destroy plan in the MR note, then add the MR label unit-delete-approved."; exit 1 ;;
+        esac
+      fi
+
+# ---------------------------------------------------------------------- lock
+# lock - this MR's lock on every affected and deleted unit: one S3 object per
+# unit under terragrunt-mr-locks/ of its account's state bucket (If-None-Match,
+# so two pipelines cannot both take it). Fails, giving back what it took, when
+# another open MR holds one of them. Released after merge by post-merge (clean
+# plan) or when the MR is closed (clean-locks).
+lock:
+  stage: lock
+  extends: [.rules:mr-default, .artifacts:out, .aws:plan]
+  needs: [detect]
+  interruptible: false
+  resource_group: mr-locks
+  variables:
+    JOB_DESCRIPTION: "takes this MR's lock on every affected and deleted unit (S3 terragrunt-mr-locks/); fails if another open MR holds one"
+  script:
+    - python3 ci/mr_lock.py acquire
+
+# ---------------------------------------------------------------------- plan
+# plan - `terraform plan -lock=false` of the affected units with the plan role
+# (read-only: no state written, no lock taken). Saves the plan files the apply
+# job applies, their JSON (Checkov, summary), ci-out/summary.md / summary.json.
+# Deleted units: `plan -destroy -lock=false` in a git worktree of the detection
+# base (where their code still is) -> ci-out/destroy-plans/.
+plan:
+  stage: plan
+  extends: [.rules:plan, .artifacts:out, .provider-cache, .aws:plan]
+  variables:
+    GIT_DEPTH: "0" # deleted units: worktree of the detection base
+    JOB_DESCRIPTION: "terraform plan -lock=false (plan role, read-only) of the affected units, plan -destroy of the deleted units (base worktree); saves plan files for apply, JSON and summary"
+  needs:
+    - detect
+    - job: lock
+      optional: true
+  timeout: 2h
+  script:
+    - ci/run_units.sh plan
+  after_script:
+    - python3 ci/summarize.py || true
+
+# -------------------------------------------------------------------- report
+# checkov - Checkov on the plan JSON (.checkov.yaml): fails on the hard-fail
+# checks (security group open to 0.0.0.0/0 on admin ports, ...), reports the rest.
+checkov:
+  stage: report
+  extends: .artifacts:out
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+  needs: [plan]
+  image:
+    name: $CHECKOV_IMAGE
+    entrypoint: [""]
+  variables:
+    JOB_DESCRIPTION: "Checkov on the plan JSON (.checkov.yaml): fails on hard-fail checks such as security groups open to the world"
+  before_script:
+    - . ci/banner.sh
+  script:
+    - info "$(find ci-out/plans-json -name tfplan.json 2>/dev/null | wc -l | tr -d ' ') plan JSON file(s) to scan, config .checkov.yaml"
+    - |
+      if find ci-out/plans-json -name tfplan.json 2>/dev/null | grep -q .; then
+        checkov -d ci-out/plans-json --config-file .checkov.yaml -o cli -o junitxml --output-file-path console,ci-out/checkov.xml
+      else
+        echo "no plans to scan"
+      fi
+  after_script:
+    - python3 ci/checkov_md.py || true
+  artifacts:
+    reports:
+      junit: ci-out/checkov.xml
+
+# mr-comment - one MR note (updated in place): plan summary per unit, locks,
+# TFLint and Checkov results. Needs GITLAB_BOT_TOKEN; without it the note is
+# printed in this log.
+mr-comment:
+  stage: report
+  needs:
+    - detect
+    - job: lock
+      optional: true
+    - job: plan
+      optional: true
+    - job: static:validate # ci-out/tflint.md
+      optional: true
+    - job: checkov
+      optional: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+      when: always
+  image: python:3.12-alpine
+  variables:
+    JOB_DESCRIPTION: "writes the MR note: plan summary per unit, locks, TFLint, Checkov (GITLAB_BOT_TOKEN)"
+  before_script:
+    - . ci/banner.sh
+  script:
+    - python3 ci/mr_comment.py
+
+# drift:report - schedule: fails when any unit plans a change (drift between
+# the code and AWS) or fails to plan.
+drift:report:
+  stage: report
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TASK == "drift"
+      when: always
+  needs: [plan]
+  image: python:3.12-alpine
+  variables:
+    JOB_DESCRIPTION: "schedule: fails when any unit plans a change (drift) or fails to plan"
+  before_script:
+    - . ci/banner.sh
+  script:
+    - cat ci-out/summary.md
+    - python3 -c "import json,sys; s=json.load(open('ci-out/summary.json')); sys.exit(1 if s['changed'] or s['failed'] else 0)"
+
+# --------------------------------------------------------------------- apply
+# Atlantis-style: apply from the MR, before merge, with the plan files saved by
+# this pipeline's plan job - no re-plan. Manual and not allow_failure: with
+# "Pipelines must succeed", an MR that changes aws/ or modules/ cannot merge
+# until it is applied. Deleted units: the same job applies their saved
+# DESTROY plans in a worktree of the base, dependents first - only in a
+# delete-only MR with the label unit-delete-approved.
+apply:
+  stage: apply
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+      changes:
+        paths:
+          - aws/**/*
+          - modules/**/*
+        compare_to: refs/heads/main
+      when: manual
+      allow_failure: false
+  # The static checks gate the apply too (a failed `hcl validate` - e.g. a
+  # deleted unit still read by another unit's dependency - must stop it), and
+  # mr-comment: the MR note shows THIS pipeline's plan before anyone applies.
+  needs:
+    - detect
+    - lock
+    - plan
+    - checkov
+    - static:hcl
+    - static:validate
+    - static:deleted-units
+    - job: static:modules
+      optional: true
+    - mr-comment
+  interruptible: false
+  resource_group: apply
+  extends: [.artifacts:out, .provider-cache, .aws:apply]
+  variables:
+    GIT_DEPTH: "0" # deleted units: worktree of the detection base
+    JOB_DESCRIPTION: "manual: apply gate (MR open at this head, main's changes since the branch reach none of its units, plans saved, locks held; destroys: label, delete-only MR), then applies the saved plan files with the apply role"
+  script:
+    - python3 ci/apply_gate.py
+    - ci/run_units.sh apply
+  after_script:
+    - python3 ci/apply_report.py || true
+
+# ---------------------------------------------------------------- post-merge
+# post-merge - main pipeline after a merge: plans the merged units again
+# (deleted units: destroy plan in the base worktree, must be empty). "No
+# changes" -> releases the merged MR's locks; otherwise comments on the MR and
+# keeps them (the code and AWS disagree: apply, or fix in a new MR).
+post-merge:
+  stage: post-merge
+  extends: .aws:plan
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: always
+  needs: [detect, plan]
+  interruptible: false
+  resource_group: mr-locks
+  variables:
+    JOB_DESCRIPTION: "after a merge: releases the merged MR's locks when the main plan is clean, else comments and keeps them"
+  script:
+    - python3 ci/mr_lock.py post-merge
+
+# clean-locks - schedule: releases the locks of closed MRs; warns about merged
+# MRs still holding locks and locks older than MR_LOCK_TTL_DAYS.
+clean-locks:
+  stage: post-merge
+  extends: .aws:plan
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TASK == "clean-locks"
+  needs: []
+  interruptible: false
+  resource_group: mr-locks
+  variables:
+    JOB_DESCRIPTION: "schedule: releases locks of closed MRs, warns about stale ones"
+  script:
+    - python3 ci/mr_lock.py clean
